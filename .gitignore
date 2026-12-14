@@ -1,0 +1,6 @@
+.env
+.env.*
+*.enc.json
+*keypair*.json
+*.tar.gz
+node_modules/
