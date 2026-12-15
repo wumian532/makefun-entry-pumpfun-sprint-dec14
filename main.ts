@@ -5,356 +5,594 @@ import {
   type Batch,
   type BotState,
   type OrderInput,
-  type TradeEventRecord,
 } from './vendor/makefun-bot.ts';
 
-// Iteration 1: Deterministic protocol-compliant baseline for pumpfun-replay/v2.
-// Tracks bonding-curve virtual/real reserves, round-trip fee + price-impact hurdle,
-// active position risk limits, and failed-order retry state.
+// Iteration 3b: Execution Polish, Latency-Safe Harvest Ratchet & Failed-Tx Resilience.
+// Separates pure external bonding-curve reserves from bot-offset reserves, filters sybil/whale
+// launch overhangs and creator concentration, probes organic fresh-buyer waves with modest
+// scouts, pyramids only when external liquidity provides a strict post-add profit cushion,
+// harvests two 32% tranches with fill-time peak-gain scaling (preventing 2-slot in-flight
+// ratchet distortion), and immediately retries 2% seeded failed-tx buys on the next batch.
 
-const PRICE_SCALE = 1_000_000_000_000n; // 1e12 fixed-point lamports-per-token scale
-const MIN_QUALIFYING_BUY = 12_000_000n; // 0.012 SOL (> 0.01 SOL guardrail floor)
-const TARGET_STAKE_LAMPORTS = 150_000_000n; // 0.15 SOL baseline stake cap
-const MIN_REAL_RESERVE = 1_500_000_000n; // 1.5 SOL real reserve -> 0.015 SOL 1% cap
-const MAX_REAL_RESERVE = 55_000_000_000n; // Avoid buying nearly exhausted curves without graduation buffer
-const BUY_SLIPPAGE_BPS = 350;
-const SELL_SLIPPAGE_BPS = 1500;
-const MAX_HOLD_SLOTS = 900; // ~6 minutes at 400ms/slot to recycle the 5 position slots
-const REENTRY_COOLDOWN_SLOTS = 600;
+const PRICE_SCALE = 1_000_000_000_000n;
+const MIN_ORDER_LAMPORTS = 11_000_000n; // > 0.01 SOL qualifying mint threshold
+const SCOUT_CAP_LAMPORTS = 45_000_000n; // 0.045 SOL probe balances Rung-2 cushion unlock vs scout risk
 
-interface MintTracker {
+const LAUNCH_WINDOW_SLOTS = 2;
+const FLOW_WINDOW_SLOTS = 45;
+const MIN_AGE_SLOTS = 15;
+const REENTRY_COOLDOWN_SLOTS = 80;
+const SCOUT_STALE_SLOTS = 80;
+const QUIET_DEAD_SLOTS = 450;
+const ADD_GAP_SLOTS = 1;
+
+const MIN_ENTRY_RQ = 2n * LAMPORTS_PER_SOL;
+const MAX_ENTRY_RQ = 25n * LAMPORTS_PER_SOL;
+const MAX_LAUNCH_RQ = 28n * LAMPORTS_PER_SOL;
+const WHALE_LAUNCH_BUY = 12n * LAMPORTS_PER_SOL;
+const MIN_CROWD_EXCESS_RQ = 4n * LAMPORTS_PER_SOL;
+const MAX_ADD_RQ = 42n * LAMPORTS_PER_SOL;
+
+const MAX_WALLET_SHARE_PCT = 32n;
+const ENTRY_MIN_PEAK_RQ_PCT = 85n;
+const HIGH_RQ_MIN_PEAK_PCT = 88n;
+
+const MIN_FRESH_BUYERS = 10;
+const MIN_WINDOW_BUYERS = 4;
+const MIN_WINDOW_NET_LAMPORTS = LAMPORTS_PER_SOL;
+const MIN_WINDOW_BUY_SELL_X10 = 18n;
+
+const SEAT_CAP_BPS = 4000n; // 40% max equity allocation per curve freezes cost basis & limits exit self-impact
+const ADD_NEAR_PEAK_SPOT_PCT = 90n;
+const ADD_MIN_NET_LAMPORTS = 500_000_000n; // 0.5 SOL net inflow in rolling window
+const ADD_MIN_BUYERS = 3;
+const POST_ADD_CUSHION_PCT = 106n; // Require projected net value >= 106% of projected cost
+
+const HARD_STOP_PCT = 88n;
+const ARM_GAIN_PCT = 28n;
+const BASE_RETAIN_GAIN_PCT = 42n;
+const SPOT_TRAIL_KEEP_PCT = 62n;
+
+const HARVEST_SLICE_PCT = 32n;
+const HARVEST1_MULT_PCT = 180n;
+const HARVEST1_RQ = 64n * LAMPORTS_PER_SOL;
+const HARVEST1_RQ_MULT_PCT = 125n;
+const HARVEST2_MULT_PCT = 270n;
+const HARVEST2_RQ = 75n * LAMPORTS_PER_SOL;
+const HARVEST2_RQ_MULT_PCT = 145n;
+const HARVEST_SLIPPAGE_BPS = 5000;
+
+const SCOUT_BUY_SLIPPAGE_BPS = 500;
+const PYRAMID_ADD_SLIPPAGE_BPS = 1250;
+const EXIT_SLIPPAGE_BPS = 10_000; // Never reject protective stops or trailing exits on fast dumps
+
+interface WindowTrade {
+  slot: number;
+  isBuy: boolean;
+  lamports: bigint;
+  user: string;
+}
+
+interface MintMicrostructure {
   mint: string;
   creator: string;
   createdSlot: number;
   lastTradeSlot: number;
-  totalBuys: number;
-  totalSells: number;
-  buySolTotal: bigint;
-  sellSolTotal: bigint;
   feeBps: bigint;
-  creatorFeeBps: bigint;
-  initialSpotPrice: bigint;
-  spotPrice: bigint;
-  peakSpotPrice: bigint;
-  recentNetSol: bigint;
-  lastExitedSlot: number;
-  entriesCount: number;
+  extVq: bigint;
+  extVt: bigint;
+  extRq: bigint;
+  extSpot: bigint;
+  launchRq: bigint;
+  maxLaunchBuy: bigint;
+  minPostLaunchRq: bigint;
+  peakExtRq: bigint;
+  peakExtSpot: bigint;
+  postBuySol: bigint;
+  postSellSol: bigint;
+  slot0Wallets: Set<string>;
+  freshBuyers: Set<string>;
+  walletNet: Map<string, bigint>;
+  window: WindowTrade[];
+  lastExitSlot: number;
+  rugged: boolean;
+  lossTrips: number;
 }
 
-interface PositionTracker {
+interface ActivePosition {
   mint: string;
-  entrySlot: number;
-  entrySpotPrice: bigint;
-  peakSpotPrice: bigint;
-  sellInFlight: boolean;
+  openSlot: number;
+  lastAddSlot: number;
+  adds: number;
+  totalBought: bigint;
+  totalSold: bigint;
+  entrySpot: bigint;
+  peakSpot: bigint;
+  peakRq: bigint;
+  peakNetGain: bigint;
+  harvestStage: number;
 }
 
-const mintStats = new Map<string, MintTracker>();
-const activePositions = new Map<string, PositionTracker>();
-
-function computeSpotPrice(virtualQuote: bigint, virtualToken: bigint): bigint {
-  if (virtualToken <= 0n) return 0n;
-  return (virtualQuote * PRICE_SCALE) / virtualToken;
+interface WindowStats {
+  buySol: bigint;
+  sellSol: bigint;
+  netSol: bigint;
+  freshBuyers: number;
 }
 
-function estimateRoundTripHurdleBps(
-  state: BotState,
-  tracker: MintTracker,
-  virtualQuote: bigint,
-  orderLamports: bigint,
-): bigint {
-  const oneWayFeeBps = tracker.feeBps + tracker.creatorFeeBps;
-  const roundTripCurveFeeBps = oneWayFeeBps * 2n;
-  const txRoundTripLamports = state.txFeeLamports() * 2n;
-  const txBps = orderLamports > 0n ? (txRoundTripLamports * BPS) / orderLamports : 500n;
-  const impactBps = virtualQuote > 0n ? (orderLamports * 2n * BPS) / virtualQuote : 200n;
-  return roundTripCurveFeeBps + txBps + impactBps;
+const mints = new Map<string, MintMicrostructure>();
+const positions = new Map<string, ActivePosition>();
+const ruggedCreators = new Set<string>();
+
+function spotPriceOf(vq: bigint, vt: bigint): bigint {
+  return vt > 0n ? (vq * PRICE_SCALE) / vt : 0n;
 }
 
-function estimateSellProceeds(
+function estimateNetSellQuote(
   tokens: bigint,
-  virtualQuote: bigint,
-  virtualToken: bigint,
-  realQuote: bigint,
+  vq: bigint,
+  vt: bigint,
+  rq: bigint,
   totalFeeBps: bigint,
 ): bigint {
-  if (tokens <= 0n || virtualToken + tokens <= 0n) return 0n;
-  const rawOut = (tokens * virtualQuote) / (virtualToken + tokens);
-  const cappedOut = rawOut > realQuote ? realQuote : rawOut;
-  const fee = (cappedOut * totalFeeBps + BPS - 1n) / BPS;
-  return cappedOut > fee ? cappedOut - fee : 0n;
+  if (tokens <= 0n || vt + tokens <= 0n) return 0n;
+  const rawQuote = (tokens * vq) / (vt + tokens);
+  const cappedQuote = rawQuote > rq ? rq : rawQuote;
+  const curveFee = (cappedQuote * totalFeeBps + BPS - 1n) / BPS;
+  return cappedQuote > curveFee ? cappedQuote - curveFee : 0n;
 }
 
-function updateTrackerFromTrade(state: BotState, e: TradeEventRecord): MintTracker {
-  const vq = BigInt(e.virtual_quote_reserves);
-  const vt = BigInt(e.virtual_token_reserves);
-  const quoteAmt = BigInt(e.quote_amount);
-  const spot = computeSpotPrice(vq, vt);
-  let t = mintStats.get(e.mint);
-  if (t === undefined) {
-    t = {
-      mint: e.mint,
-      creator: e.creator,
-      createdSlot: e.slot,
-      lastTradeSlot: e.slot,
-      totalBuys: 0,
-      totalSells: 0,
-      buySolTotal: 0n,
-      sellSolTotal: 0n,
-      feeBps: BigInt(state.hello.fees.protocol_bps_fallback),
-      creatorFeeBps: BigInt(state.hello.fees.creator_bps_fallback),
-      initialSpotPrice: spot,
-      spotPrice: spot,
-      peakSpotPrice: spot,
-      recentNetSol: 0n,
-      lastExitedSlot: -10_000,
-      entriesCount: 0,
-    };
-    mintStats.set(e.mint, t);
+function computeWindowStats(m: MintMicrostructure): WindowStats {
+  let buySol = 0n;
+  let sellSol = 0n;
+  const buyers = new Set<string>();
+  for (const w of m.window) {
+    if (w.isBuy) {
+      buySol += w.lamports;
+      if (!m.slot0Wallets.has(w.user)) buyers.add(w.user);
+    } else {
+      sellSol += w.lamports;
+    }
   }
-
-  const slotGap = e.slot > t.lastTradeSlot ? e.slot - t.lastTradeSlot : 0;
-  if (slotGap >= 50) {
-    t.recentNetSol = 0n;
-  } else if (slotGap > 0) {
-    // Exponential-like integer decay over slots
-    const keepNum = BigInt(50 - slotGap);
-    t.recentNetSol = (t.recentNetSol * keepNum) / 50n;
-  }
-
-  t.lastTradeSlot = e.slot;
-  t.spotPrice = spot;
-  if (spot > t.peakSpotPrice) t.peakSpotPrice = spot;
-
-  const reportedFee = BigInt(e.fee_basis_points);
-  if (reportedFee > 0n) {
-    t.feeBps = reportedFee;
-    t.creatorFeeBps = BigInt(e.creator_fee_basis_points);
-  }
-
-  if (e.is_buy) {
-    t.totalBuys += 1;
-    t.buySolTotal += quoteAmt;
-    t.recentNetSol += quoteAmt;
-  } else {
-    t.totalSells += 1;
-    t.sellSolTotal += quoteAmt;
-    t.recentNetSol -= quoteAmt;
-  }
-  return t;
+  return {
+    buySol,
+    sellSol,
+    netSol: buySol - sellSol,
+    freshBuyers: buyers.size,
+  };
 }
 
 await runBot({
-  onHello(_state) {
-    mintStats.clear();
-    activePositions.clear();
+  onHello(_state: BotState) {
+    mints.clear();
+    positions.clear();
+    ruggedCreators.clear();
   },
 
-  onBatch(state, batch: Batch): OrderInput[] {
-    const fallbackProto = BigInt(state.hello.fees.protocol_bps_fallback);
-    const fallbackCreator = BigInt(state.hello.fees.creator_bps_fallback);
-
-    // 1. Reconcile fills from previous orders (including 2% failed tx retries and harness closes)
-    for (const f of batch.fills) {
-      if (f.side === 'buy' && f.status === 'filled') {
-        const curve = state.curves.get(f.mint);
-        const spot = curve
-          ? computeSpotPrice(curve.virtual_quote_reserves, curve.virtual_token_reserves)
-          : 0n;
-        const existing = activePositions.get(f.mint);
-        if (existing === undefined) {
-          activePositions.set(f.mint, {
-            mint: f.mint,
-            entrySlot: f.slot,
-            entrySpotPrice: spot,
-            peakSpotPrice: spot,
-            sellInFlight: false,
-          });
-        } else if (spot > existing.peakSpotPrice) {
-          existing.peakSpotPrice = spot;
-        }
-      } else if (f.side === 'sell') {
-        const pos = activePositions.get(f.mint);
-        if (pos !== undefined) {
-          pos.sellInFlight = false;
-        }
-        if (f.status === 'filled' && !state.positions.has(f.mint)) {
-          activePositions.delete(f.mint);
-          const t = mintStats.get(f.mint);
-          if (t !== undefined) t.lastExitedSlot = f.slot;
-        }
-      }
-    }
-
-    // Clean up any position closed externally that is no longer in state.positions
-    for (const mint of [...activePositions.keys()]) {
-      if (!state.positions.has(mint)) {
-        activePositions.delete(mint);
-      }
-    }
-
-    // 2. Process this slot's events
+  onBatch(state: BotState, batch: Batch): OrderInput[] {
+    const fallbackFeeBps = BigInt(
+      state.hello.fees.protocol_bps_fallback + state.hello.fees.creator_bps_fallback,
+    );
+    const txFee = state.txFeeLamports();
     const touchedMints: string[] = [];
     const touchedSet = new Set<string>();
+
+    // 1. Ingest pure external chain events
     for (const e of batch.events) {
       if (e.event === 'CreateEvent') {
-        const spot = computeSpotPrice(
-          BigInt(e.virtual_quote_reserves),
-          BigInt(e.virtual_token_reserves),
-        );
-        mintStats.set(e.mint, {
+        const vq = BigInt(e.virtual_quote_reserves);
+        const vt = BigInt(e.virtual_token_reserves);
+        const sp = spotPriceOf(vq, vt);
+        mints.set(e.mint, {
           mint: e.mint,
           creator: e.creator,
           createdSlot: e.slot,
           lastTradeSlot: e.slot,
-          totalBuys: 0,
-          totalSells: 0,
-          buySolTotal: 0n,
-          sellSolTotal: 0n,
-          feeBps: fallbackProto,
-          creatorFeeBps: fallbackCreator,
-          initialSpotPrice: spot,
-          spotPrice: spot,
-          peakSpotPrice: spot,
-          recentNetSol: 0n,
-          lastExitedSlot: -10_000,
-          entriesCount: 0,
+          feeBps: fallbackFeeBps,
+          extVq: vq,
+          extVt: vt,
+          extRq: 0n,
+          extSpot: sp,
+          launchRq: 0n,
+          maxLaunchBuy: 0n,
+          minPostLaunchRq: -1n,
+          peakExtRq: 0n,
+          peakExtSpot: sp,
+          postBuySol: 0n,
+          postSellSol: 0n,
+          slot0Wallets: new Set<string>([e.creator, e.user]),
+          freshBuyers: new Set<string>(),
+          walletNet: new Map<string, bigint>(),
+          window: [],
+          lastExitSlot: -10_000,
+          rugged: false,
+          lossTrips: 0,
         });
       } else if (e.event === 'TradeEvent') {
-        updateTrackerFromTrade(state, e);
+        const m = mints.get(e.mint);
+        if (m === undefined) continue;
+
+        const vq = BigInt(e.virtual_quote_reserves);
+        const vt = BigInt(e.virtual_token_reserves);
+        const rq = BigInt(e.real_quote_reserves);
+        const amt = BigInt(e.quote_amount);
+        const sp = spotPriceOf(vq, vt);
+
+        const reportedProtoFee = BigInt(e.fee_basis_points);
+        if (reportedProtoFee > 0n) {
+          m.feeBps = reportedProtoFee + BigInt(e.creator_fee_basis_points);
+        }
+
+        const prevRq = m.extRq;
+        m.lastTradeSlot = e.slot;
+        m.extVq = vq;
+        m.extVt = vt;
+        m.extRq = rq;
+        m.extSpot = sp;
+        if (sp > m.peakExtSpot) m.peakExtSpot = sp;
+        if (rq > m.peakExtRq) m.peakExtRq = rq;
+
+        if (e.slot <= m.createdSlot + LAUNCH_WINDOW_SLOTS) {
+          if (rq > m.launchRq) m.launchRq = rq;
+          if (e.is_buy) {
+            m.slot0Wallets.add(e.user);
+            if (amt > m.maxLaunchBuy) m.maxLaunchBuy = amt;
+          }
+        } else {
+          if (m.minPostLaunchRq < 0n || rq < m.minPostLaunchRq) {
+            m.minPostLaunchRq = rq;
+          }
+          if (e.is_buy) {
+            m.postBuySol += amt;
+            if (!m.slot0Wallets.has(e.user)) m.freshBuyers.add(e.user);
+          } else {
+            m.postSellSol += amt;
+          }
+        }
+
+        if (e.is_buy) {
+          m.walletNet.set(e.user, (m.walletNet.get(e.user) ?? 0n) + amt);
+        } else {
+          m.walletNet.set(e.user, (m.walletNet.get(e.user) ?? 0n) - amt);
+          // Volume-weighted rug shock circuit breaker (>= 4 SOL single dump draining >= 35% of real reserve)
+          if (amt >= 4n * LAMPORTS_PER_SOL && prevRq > 0n && amt * 100n >= prevRq * 35n) {
+            ruggedCreators.add(m.creator);
+            m.rugged = true;
+          }
+        }
+
+        m.window.push({ slot: e.slot, isBuy: e.is_buy, lamports: amt, user: e.user });
         if (!touchedSet.has(e.mint)) {
           touchedSet.add(e.mint);
           touchedMints.push(e.mint);
         }
       } else if (e.event === 'CompleteEvent') {
-        activePositions.delete(e.mint);
+        positions.delete(e.mint);
+      }
+    }
+
+    // 2. Reconcile fills, retry seeded failed-tx buys, and scale peakNetGain on partial sell resolution
+    for (const f of batch.fills) {
+      if (f.side === 'buy' && f.status === 'failed' && !touchedSet.has(f.mint)) {
+        touchedSet.add(f.mint);
+        touchedMints.push(f.mint);
+      }
+      if (f.side === 'buy' && f.status === 'filled') {
+        const paid = BigInt(f.quote_lamports);
+        const m = mints.get(f.mint);
+        const sp = m ? m.extSpot : 0n;
+        const rq = m ? m.extRq : 0n;
+        const existing = positions.get(f.mint);
+        if (existing === undefined) {
+          positions.set(f.mint, {
+            mint: f.mint,
+            openSlot: f.slot,
+            lastAddSlot: f.slot,
+            adds: 1,
+            totalBought: paid,
+            totalSold: 0n,
+            entrySpot: sp,
+            peakSpot: sp,
+            peakRq: rq,
+            peakNetGain: 0n,
+            harvestStage: 0,
+          });
+        } else {
+          existing.adds += 1;
+          existing.lastAddSlot = f.slot;
+          existing.totalBought += paid;
+          if (sp > existing.peakSpot) existing.peakSpot = sp;
+          if (rq > existing.peakRq) existing.peakRq = rq;
+        }
+      } else if (f.side === 'sell' && f.status === 'filled') {
+        const p = positions.get(f.mint);
+        if (p !== undefined) {
+          p.totalSold += BigInt(f.quote_lamports);
+          const remaining = state.positions.get(f.mint);
+          const soldTokens = BigInt(f.token_amount);
+          if (remaining !== undefined && remaining.token_amount + soldTokens > 0n) {
+            p.peakNetGain =
+              (p.peakNetGain * remaining.token_amount) / (remaining.token_amount + soldTokens);
+          }
+        }
+        if (!state.positions.has(f.mint)) {
+          const m = mints.get(f.mint);
+          if (m !== undefined && p !== undefined) {
+            m.lastExitSlot = f.slot;
+            if (p.totalSold < p.totalBought) m.lossTrips += 1;
+            else m.lossTrips = 0;
+          }
+          positions.delete(f.mint);
+        }
+      }
+    }
+
+    for (const mint of [...positions.keys()]) {
+      if (!state.positions.has(mint)) positions.delete(mint);
+    }
+
+    // Prune rolling trade windows for touched & held mints
+    for (const mint of touchedMints) {
+      const m = mints.get(mint);
+      if (m !== undefined) {
+        while (m.window.length > 0 && batch.slot - m.window[0].slot > FLOW_WINDOW_SLOTS) {
+          m.window.shift();
+        }
+      }
+    }
+    for (const mint of state.positions.keys()) {
+      const m = mints.get(mint);
+      if (m !== undefined) {
+        while (m.window.length > 0 && batch.slot - m.window[0].slot > FLOW_WINDOW_SLOTS) {
+          m.window.shift();
+        }
+      }
+    }
+
+    // 3. Compute mark-to-market account equity
+    let equity = state.cash;
+    for (const [mint, h] of state.positions) {
+      const c = state.curves.get(mint);
+      const m = mints.get(mint);
+      if (c !== undefined && !c.complete) {
+        const val = estimateNetSellQuote(
+          h.token_amount,
+          c.virtual_quote_reserves,
+          c.virtual_token_reserves,
+          c.real_quote_reserves,
+          m ? m.feeBps : fallbackFeeBps,
+        );
+        if (val > txFee) equity += val - txFee;
       }
     }
 
     const orders: OrderInput[] = [];
     const maxOrders = state.hello.caps.max_orders_per_batch;
-    const txFee = state.txFeeLamports();
     let freeCash = state.freeCashLamports();
 
-    // Pending orders by mint so we never duplicate in-flight buys/sells
-    const pendingSellMints = new Set<string>();
-    const pendingBuyMints = new Set<string>();
-    for (const p of state.pending.values()) {
-      if (p.order.side === 'sell') pendingSellMints.add(p.order.mint);
-      else pendingBuyMints.add(p.order.mint);
+    const pendingBuy = new Set<string>();
+    const pendingSell = new Set<string>();
+    for (const pend of state.pending.values()) {
+      if (pend.order.side === 'buy') pendingBuy.add(pend.order.mint);
+      else pendingSell.add(pend.order.mint);
     }
 
-    // 3. Evaluate exits on held positions first (in canonical mint order)
+    const seatCap = (equity * SEAT_CAP_BPS) / BPS;
     const heldMints = [...state.positions.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+    // 4. Manage exits and cushioned pyramid adds on held positions
     for (const mint of heldMints) {
       if (orders.length >= maxOrders) break;
-      if (pendingSellMints.has(mint)) continue;
-      if (freeCash < txFee) break;
-
-      const holding = state.positions.get(mint);
-      const curve = state.curves.get(mint);
-      if (holding === undefined || curve === undefined || curve.complete) continue;
-
-      const tracker = mintStats.get(mint);
-      const totalFeeBps = tracker ? tracker.feeBps + tracker.creatorFeeBps : fallbackProto + fallbackCreator;
-      const spot = computeSpotPrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-
-      let pos = activePositions.get(mint);
-      if (pos === undefined) {
-        pos = {
-          mint,
-          entrySlot: batch.slot,
-          entrySpotPrice: spot,
-          peakSpotPrice: spot,
-          sellInFlight: false,
-        };
-        activePositions.set(mint, pos);
+      const h = state.positions.get(mint);
+      const c = state.curves.get(mint);
+      const m = mints.get(mint);
+      const p = positions.get(mint);
+      if (h === undefined || c === undefined || c.complete || m === undefined || p === undefined) {
+        continue;
       }
-      if (spot > pos.peakSpotPrice) pos.peakSpotPrice = spot;
 
-      const netLiquidation = estimateSellProceeds(
-        holding.token_amount,
-        curve.virtual_quote_reserves,
-        curve.virtual_token_reserves,
-        curve.real_quote_reserves,
-        totalFeeBps,
+      if (m.extSpot > p.peakSpot) p.peakSpot = m.extSpot;
+      if (m.extRq > p.peakRq) p.peakRq = m.extRq;
+
+      const netVal = estimateNetSellQuote(
+        h.token_amount,
+        c.virtual_quote_reserves,
+        c.virtual_token_reserves,
+        c.real_quote_reserves,
+        m.feeBps,
       );
-      if (netLiquidation <= txFee) continue;
+      const cost = h.cost_lamports;
+      const curGain = netVal > cost ? netVal - cost : 0n;
+      if (curGain > p.peakNetGain) p.peakNetGain = curGain;
 
-      const heldSlots = batch.slot - pos.entrySlot;
-      const cost = holding.cost_lamports;
+      const ws = computeWindowStats(m);
+      const heldSlots = batch.slot - p.openSlot;
+      const quietSlots = batch.slot - m.lastTradeSlot;
 
-      // Stop loss at -12% net value, take profit at +22% net value, trailing stop -10% from peak spot after +10% gain, or time decay
-      const hitStopLoss = cost > 0n && netLiquidation * 100n <= cost * 88n;
-      const hitTakeProfit = cost > 0n && netLiquidation * 100n >= cost * 122n;
-      const hitTrailingStop =
-        pos.entrySpotPrice > 0n &&
-        pos.peakSpotPrice * 100n >= pos.entrySpotPrice * 112n &&
-        spot * 100n <= pos.peakSpotPrice * 90n;
-      const hitTimeStop = heldSlots >= MAX_HOLD_SLOTS;
+      if (!pendingSell.has(mint) && freeCash >= txFee && netVal > txFee) {
+        const hitHardStop = cost > 0n && netVal * 100n <= cost * HARD_STOP_PCT;
 
-      if (hitStopLoss || hitTakeProfit || hitTrailingStop || hitTimeStop) {
-        orders.push({
-          side: 'sell',
-          mint,
-          token_amount: holding.token_amount,
-          max_slippage_bps: SELL_SLIPPAGE_BPS,
-        });
-        pos.sellInFlight = true;
-        freeCash -= txFee;
+        let retainPct = BASE_RETAIN_GAIN_PCT;
+        if (m.extRq >= 68n * LAMPORTS_PER_SOL) retainPct = 78n;
+        else if (m.extRq >= 50n * LAMPORTS_PER_SOL) retainPct = 66n;
+
+        const armed = cost > 0n && p.peakNetGain * 100n >= cost * ARM_GAIN_PCT;
+        const hitProfitRatchet = armed && curGain * 100n <= p.peakNetGain * retainPct;
+        const hitSpotTrail = p.peakSpot > 0n && m.extSpot * 100n <= p.peakSpot * SPOT_TRAIL_KEEP_PCT;
+        const hitScoutStale = p.adds === 1 && heldSlots >= SCOUT_STALE_SLOTS && netVal * 100n < cost * 106n;
+        const hitQuietDead = quietSlots >= QUIET_DEAD_SLOTS;
+
+        if (hitHardStop || hitProfitRatchet || hitSpotTrail || hitScoutStale || hitQuietDead || m.rugged) {
+          orders.push({
+            side: 'sell',
+            mint,
+            token_amount: h.token_amount,
+            max_slippage_bps: EXIT_SLIPPAGE_BPS,
+          });
+          pendingSell.add(mint);
+          freeCash -= txFee;
+          continue;
+        }
+
+        // Two-stage sliced profit harvesting to lock cash & shrink remaining exit self-impact
+        if (cost > 0n && h.token_amount > 1000n) {
+          const valMultPct = (netVal * 100n) / cost;
+          let triggerHarvest = false;
+          if (
+            p.harvestStage === 0 &&
+            (valMultPct >= HARVEST1_MULT_PCT ||
+              (m.extRq >= HARVEST1_RQ && valMultPct >= HARVEST1_RQ_MULT_PCT))
+          ) {
+            p.harvestStage = 1;
+            triggerHarvest = true;
+          } else if (
+            p.harvestStage === 1 &&
+            (valMultPct >= HARVEST2_MULT_PCT ||
+              (m.extRq >= HARVEST2_RQ && valMultPct >= HARVEST2_RQ_MULT_PCT))
+          ) {
+            p.harvestStage = 2;
+            triggerHarvest = true;
+          }
+
+          if (triggerHarvest) {
+            const sellTokens = (h.token_amount * HARVEST_SLICE_PCT) / 100n;
+            const sliceOut = estimateNetSellQuote(
+              sellTokens,
+              c.virtual_quote_reserves,
+              c.virtual_token_reserves,
+              c.real_quote_reserves,
+              m.feeBps,
+            );
+            if (sellTokens > 0n && sliceOut > MIN_ORDER_LAMPORTS) {
+              orders.push({
+                side: 'sell',
+                mint,
+                token_amount: sellTokens,
+                max_slippage_bps: HARVEST_SLIPPAGE_BPS,
+              });
+              pendingSell.add(mint);
+              freeCash -= txFee;
+              continue;
+            }
+          }
+        }
+      }
+
+      // Cushioned Pyramid Gate: only add into confirmed demand when projected net value retains >= +6% surplus
+      if (
+        !pendingBuy.has(mint) &&
+        !pendingSell.has(mint) &&
+        batch.slot - p.lastAddSlot >= ADD_GAP_SLOTS &&
+        cost < seatCap &&
+        m.extRq <= MAX_ADD_RQ &&
+        m.extSpot * 100n >= p.peakSpot * ADD_NEAR_PEAK_SPOT_PCT &&
+        ws.netSol >= ADD_MIN_NET_LAMPORTS &&
+        ws.freshBuyers >= ADD_MIN_BUYERS &&
+        ws.buySol * 10n >= ws.sellSol * 15n
+      ) {
+        const maxBuy = state.maxBuyLamports(mint);
+        const room = seatCap - cost;
+        const amt = maxBuy < room ? maxBuy : room;
+        if (amt >= MIN_ORDER_LAMPORTS && freeCash >= amt + txFee * 4n) {
+          const projectedVal = netVal + (amt * 97n) / 100n;
+          const projectedCost = cost + amt;
+          if (projectedVal * 100n >= projectedCost * POST_ADD_CUSHION_PCT) {
+            orders.push({
+              side: 'buy',
+              mint,
+              quote_lamports: amt,
+              max_slippage_bps: PYRAMID_ADD_SLIPPAGE_BPS,
+            });
+            pendingBuy.add(mint);
+            freeCash -= amt + txFee;
+          }
+        }
       }
     }
 
-    // 4. Evaluate new entries on mints traded in this slot
+    // 5. Evaluate new organic scout entries
     let openSlots = state.hello.caps.max_open_positions - state.committedPositionCount();
     if (openSlots <= 0 || orders.length >= maxOrders) return orders;
 
-    // Sort candidates deterministically by recent net SOL inflow descending, then mint lexicographically
-    touchedMints.sort((a, b) => {
-      const ta = mintStats.get(a)!;
-      const tb = mintStats.get(b)!;
-      if (tb.recentNetSol !== ta.recentNetSol) {
-        return tb.recentNetSol > ta.recentNetSol ? 1 : -1;
-      }
-      return a < b ? -1 : a > b ? 1 : 0;
-    });
+    interface Candidate {
+      mint: string;
+      score: number;
+      maxBuy: bigint;
+    }
+    const candidates: Candidate[] = [];
 
     for (const mint of touchedMints) {
-      if (openSlots <= 0 || orders.length >= maxOrders) break;
-      if (state.positions.has(mint) || pendingBuyMints.has(mint) || pendingSellMints.has(mint)) continue;
+      if (state.positions.has(mint) || pendingBuy.has(mint) || pendingSell.has(mint)) continue;
+      const c = state.curves.get(mint);
+      const m = mints.get(mint);
+      if (c === undefined || c.complete || m === undefined) continue;
+      if (ruggedCreators.has(m.creator) || m.rugged) continue;
+      if (m.lossTrips >= 1) continue;
+      if (batch.slot - m.lastExitSlot < REENTRY_COOLDOWN_SLOTS) continue;
 
-      const curve = state.curves.get(mint);
-      const tracker = mintStats.get(mint);
-      if (curve === undefined || curve.complete || tracker === undefined) continue;
-      if (tracker.entriesCount >= 2) continue;
-      if (batch.slot - tracker.lastExitedSlot < REENTRY_COOLDOWN_SLOTS) continue;
+      const age = batch.slot - m.createdSlot;
+      const rq = m.extRq;
+      if (age < MIN_AGE_SLOTS || rq < MIN_ENTRY_RQ || rq > MAX_ENTRY_RQ) continue;
 
-      const rq = curve.real_quote_reserves;
-      if (rq < MIN_REAL_RESERVE || rq > MAX_REAL_RESERVE) continue;
-      if (tracker.totalBuys < 5) continue;
-      if (tracker.recentNetSol < LAMPORTS_PER_SOL / 2n) continue;
-      if (tracker.buySolTotal * 10n < tracker.sellSolTotal * 15n) continue;
+      // Filter sybil launch bundles and unshaken single-whale launch buys
+      if (m.launchRq > MAX_LAUNCH_RQ) continue;
+      if (m.maxLaunchBuy >= WHALE_LAUNCH_BUY && m.postSellSol < m.maxLaunchBuy) continue;
+
+      if (m.peakExtRq >= 20n * LAMPORTS_PER_SOL && rq * 100n < m.peakExtRq * HIGH_RQ_MIN_PEAK_PCT) {
+        continue;
+      }
+      if (rq * 100n < m.peakExtRq * ENTRY_MIN_PEAK_RQ_PCT) continue;
 
       const maxBuy = state.maxBuyLamports(mint);
-      if (maxBuy < MIN_QUALIFYING_BUY) continue;
-      const stake = maxBuy < TARGET_STAKE_LAMPORTS ? maxBuy : TARGET_STAKE_LAMPORTS;
-      if (freeCash < stake + txFee * 4n) continue;
+      if (maxBuy < MIN_ORDER_LAMPORTS) continue;
 
-      // Require price appreciation from launch to exceed 2x the round-trip fee + impact hurdle
-      const hurdleBps = estimateRoundTripHurdleBps(state, tracker, curve.virtual_quote_reserves, stake);
-      if (tracker.initialSpotPrice > 0n) {
-        const gainBps = ((tracker.spotPrice - tracker.initialSpotPrice) * BPS) / tracker.initialSpotPrice;
-        if (gainBps < hurdleBps * 2n) continue;
+      // All-wallet concentration limit (including creator!)
+      let maxWalletLamports = 0n;
+      for (const netHeld of m.walletNet.values()) {
+        if (netHeld > maxWalletLamports) maxWalletLamports = netHeld;
       }
+      if (rq > 0n && maxWalletLamports * 100n > rq * MAX_WALLET_SHARE_PCT) continue;
+
+      // Require launch overhang shakeout OR clear post-launch crowd reserve excess
+      const launchShaken =
+        m.launchRq <= 3n * LAMPORTS_PER_SOL ||
+        m.postSellSol * 100n >= m.launchRq * 45n ||
+        (m.minPostLaunchRq >= 0n && m.minPostLaunchRq * 100n <= m.launchRq * 65n);
+      const crowdExcess = rq >= m.launchRq + MIN_CROWD_EXCESS_RQ;
+      if (!launchShaken && !crowdExcess) continue;
+
+      const ws = computeWindowStats(m);
+      if (
+        m.freshBuyers.size < MIN_FRESH_BUYERS ||
+        ws.freshBuyers < MIN_WINDOW_BUYERS ||
+        ws.netSol < MIN_WINDOW_NET_LAMPORTS ||
+        ws.buySol * 10n < ws.sellSol * MIN_WINDOW_BUY_SELL_X10
+      ) {
+        continue;
+      }
+
+      const score = Number(ws.netSol / 1_000_000n) + ws.freshBuyers * 400;
+      candidates.push({ mint, score, maxBuy });
+    }
+
+    candidates.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.mint < b.mint ? -1 : a.mint > b.mint ? 1 : 0;
+    });
+
+    for (const cand of candidates) {
+      if (openSlots <= 0 || orders.length >= maxOrders) break;
+      const amt = cand.maxBuy < SCOUT_CAP_LAMPORTS ? cand.maxBuy : SCOUT_CAP_LAMPORTS;
+      if (amt < MIN_ORDER_LAMPORTS || freeCash < amt + txFee * 4n) continue;
 
       orders.push({
         side: 'buy',
-        mint,
-        quote_lamports: stake,
-        max_slippage_bps: BUY_SLIPPAGE_BPS,
+        mint: cand.mint,
+        quote_lamports: amt,
+        max_slippage_bps: SCOUT_BUY_SLIPPAGE_BPS,
       });
-      tracker.entriesCount += 1;
-      freeCash -= stake + txFee;
+      pendingBuy.add(cand.mint);
+      freeCash -= amt + txFee;
       openSlots -= 1;
     }
 
